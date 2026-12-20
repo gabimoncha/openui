@@ -116,11 +116,9 @@ function evaluatePropValue(
     }
   }
   if (needsEval) {
-    const result: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(obj)) {
-      result[k] = callbacks.recurse(v, reactiveSchema);
-    }
-    return result;
+    return Object.fromEntries(
+      Object.entries(obj).map(([key, item]) => [key, callbacks.recurse(item, reactiveSchema)]),
+    );
   }
 
   return value;

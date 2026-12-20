@@ -4,7 +4,7 @@
 
 import type { ASTNode } from "./ast";
 import { isASTNode, isRuntimeExpr, literalValue, toLiteralAST } from "./ast";
-import { getCallDefs, isReservedCall, RESERVED_CALLS } from "./builtins";
+import { getCallDefs, isReservedCall, RESERVED_CALLS } from "./builtin-calls";
 import {
   isElementNode,
   type CallDef,
@@ -106,9 +106,9 @@ function isRuntimeCall(name: string, ctx: MaterializeCtx): boolean {
 
 // [Num 1, Ref x] with params [a, b] -> {a: Num 1, b: Ref x}; extra args dropped
 export function nameArgs(args: ASTNode[], params: ParamDef[]): Record<string, ASTNode> {
-  const named: Record<string, ASTNode> = {};
-  for (let i = 0; i < params.length && i < args.length; i++) named[params[i]!.name] = args[i]!;
-  return named;
+  return Object.fromEntries(
+    params.slice(0, args.length).map((param, i) => [param.name, args.at(i)!]),
+  );
 }
 
 // @Percent("x", 4) -> type-mismatch at parse time, call becomes null
@@ -126,11 +126,11 @@ export function mapCallArgs(
       got: args.length,
     });
   }
-  const mapped = nameArgs(args, params);
+  const mapped = new Map(Object.entries(nameArgs(args, params)));
   let invalid = false;
   const errorsBefore = ctx.errors.length;
   for (const p of params) {
-    const arg = mapped[p.name];
+    const arg = mapped.get(p.name);
     const lit = arg ? literalValue(arg) : { v: undefined };
     if (!lit) continue;
     if (lit.v == null) {
@@ -145,13 +145,13 @@ export function mapCallArgs(
     let next = validateSchemaValue(lit.v, p.schema, name, `/${p.name}`, ctx);
     if (next === INVALID) next = resolveInvalidValue(p.required, p.defaultValue);
     if (next === INVALID) invalid = true;
-    else if (next === undefined) delete mapped[p.name];
-    else if (next !== lit.v) mapped[p.name] = toLiteralAST(next);
+    else if (next === undefined) mapped.delete(p.name);
+    else if (next !== lit.v) mapped.set(p.name, toLiteralAST(next));
   }
   // An action never runs with a value the model did not write:
   // @ExportFile("report", "xlsx") is a no-op, not an export with the "csv" default
   if (def.kind === "action" && ctx.errors.length > errorsBefore) invalid = true;
-  return invalid ? null : mapped;
+  return invalid ? null : Object.fromEntries(mapped);
 }
 
 // @Percent(3, total) -> mappedProps {part: Num 3, total: <total AST>}
@@ -226,11 +226,7 @@ function materializeExprInternal(
       // Catalog component: add mappedProps for the evaluator
       const def = ctx.cat?.get(node.name);
       if (def) {
-        const mappedProps: Record<string, ASTNode> = {};
-        for (let i = 0; i < def.params.length && i < recursedArgs.length; i++) {
-          mappedProps[def.params[i].name] = recursedArgs[i];
-        }
-        return { ...node, args: recursedArgs, mappedProps };
+        return { ...node, args: recursedArgs, mappedProps: nameArgs(recursedArgs, def.params) };
       }
       // Unknown component in expression: push error (same as value path)
       pushValidationIssue(ctx, node.name, "", {
@@ -334,9 +330,7 @@ export function materializeValue(node: ASTNode, ctx: MaterializeCtx): unknown {
       return items;
     }
     case "Obj": {
-      const o: Record<string, unknown> = {};
-      for (const [k, v] of node.entries) o[k] = materializeValue(v, ctx);
-      return o;
+      return Object.fromEntries(node.entries.map(([k, v]) => [k, materializeValue(v, ctx)]));
     }
 
     // ── Component nodes ──────────────────────────────────────────────────
@@ -362,7 +356,7 @@ export function materializeValue(node: ASTNode, ctx: MaterializeCtx): unknown {
       }
 
       const def = ctx.cat?.get(name);
-      const props: Record<string, unknown> = {};
+      const props = new Map<string, unknown>();
 
       if (def) {
         // Set when a REQUIRED prop holds invalid data with no default to fall
@@ -372,7 +366,7 @@ export function materializeValue(node: ASTNode, ctx: MaterializeCtx): unknown {
         for (let i = 0; i < def.params.length && i < args.length; i++) {
           const param = def.params[i];
           const value = materializeValue(args[i], ctx);
-          props[param.name] = value;
+          props.set(param.name, value);
           if (param.schema === undefined) continue;
           // Single validation entry point: scalar leaf type/enum for simple
           // props, recursive key/type checks (with pruning) for nested shapes.
@@ -382,9 +376,9 @@ export function materializeValue(node: ASTNode, ctx: MaterializeCtx): unknown {
             // every nested edge; propagation here means dropping the component.
             next = resolveInvalidValue(param.required, param.defaultValue);
             if (next === INVALID) dropComponent = true;
-            else if (next === undefined) delete props[param.name];
+            else if (next === undefined) props.delete(param.name);
           }
-          if (next !== INVALID && next !== undefined) props[param.name] = next;
+          if (next !== INVALID && next !== undefined) props.set(param.name, next);
         }
 
         // Report excess positional args (extra args are silently dropped)
@@ -398,12 +392,12 @@ export function materializeValue(node: ASTNode, ctx: MaterializeCtx): unknown {
 
         // Validate required props — try defaultValue first before dropping
         const missingRequired = def.params.filter(
-          (p) => p.required && (!(p.name in props) || props[p.name] === null),
+          (p) => p.required && (!props.has(p.name) || props.get(p.name) === null),
         );
         if (missingRequired.length) {
           const stillInvalid = missingRequired.filter((p) => {
             if (p.defaultValue !== undefined) {
-              props[p.name] = p.defaultValue;
+              props.set(p.name, p.defaultValue);
               return false;
             }
             return true;
@@ -411,7 +405,7 @@ export function materializeValue(node: ASTNode, ctx: MaterializeCtx): unknown {
           if (stillInvalid.length) {
             for (const p of stillInvalid) {
               pushValidationIssue(ctx, name, `/${p.name}`, {
-                code: p.name in props ? "null-required" : "missing-required",
+                code: props.has(p.name) ? "null-required" : "missing-required",
                 signature: buildParamsSignature(name, def.params),
               });
             }
@@ -431,11 +425,12 @@ export function materializeValue(node: ASTNode, ctx: MaterializeCtx): unknown {
         return null;
       }
 
-      const hasDynamicProps = Object.values(props).some((v) => containsDynamicValue(v));
+      const record = Object.fromEntries(props);
+      const hasDynamicProps = Object.values(record).some((v) => containsDynamicValue(v));
       return {
         type: "element",
         typeName: name,
-        props,
+        props: record,
         partial: ctx.partial,
         hasDynamicProps,
         ...(node.componentId ? { componentId: node.componentId } : {}),

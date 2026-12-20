@@ -1,12 +1,13 @@
 import { evaluate } from "../runtime/evaluator";
-import {
-  captureParserParseException,
-  captureParserParseResult,
-  prepareParserParseTelemetry,
-} from "../telemetry/runtime";
 import type { ASTNode, Statement } from "./ast";
 import { isASTNode, walkAST } from "./ast";
-import { ACTION_DEFS, BUILTIN_CALLS, isBuiltin, isReservedCall, RESERVED_CALLS } from "./builtins";
+import {
+  ACTION_DEF_NAMES,
+  BUILTIN_CALLS,
+  isBuiltin,
+  isReservedCall,
+  RESERVED_CALLS,
+} from "./builtin-calls";
 import { parseExpression } from "./expressions";
 import { tokenize } from "./lexer";
 import { materializeExpr, materializeValue, withStatement, withStatementId } from "./materialize";
@@ -100,10 +101,10 @@ function findQueryCycles(queries: QueryStatementInfo[]): string[][] {
  * A state default is evaluated once, with the defaults declared above it; query results read as
  * null. Library functions and actions only exist in the client, so a default calling one is null.
  */
-function stateDefault(value: unknown, declared: Record<string, unknown>): unknown {
+function stateDefault(value: unknown, declared: ReadonlyMap<string, unknown>): unknown {
   if (isASTNode(value)) {
     return onlyBuiltinFunctions(value)
-      ? evaluate(value, { getState: (name) => declared[name] ?? null, resolveRef: () => null })
+      ? evaluate(value, { getState: (name) => declared.get(name) ?? null, resolveRef: () => null })
       : null;
   }
   if (Array.isArray(value)) return value.map((item) => stateDefault(item, declared));
@@ -174,16 +175,16 @@ function extractStatements(
   queryStatements: QueryStatementInfo[];
   mutationStatements: MutationStatementInfo[];
 } {
-  const stateDeclarations: Record<string, unknown> = {};
+  const stateDeclarations = new Map<string, unknown>();
   const queryStatements: QueryStatementInfo[] = [];
   const mutationStatements: MutationStatementInfo[] = [];
 
   for (const stmt of stmts) {
     switch (stmt.kind) {
       case "state":
-        stateDeclarations[stmt.id] = stateDefault(
-          materializeValue(stmt.init, ctx),
-          stateDeclarations,
+        stateDeclarations.set(
+          stmt.id,
+          stateDefault(materializeValue(stmt.init, ctx), stateDeclarations),
         );
         break;
       case "query": {
@@ -240,14 +241,16 @@ function extractStatements(
     for (const node of nodes) {
       for (const dep of collectQueryDeps(node)) {
         if (dep === partialRef?.name && partialRef.stmts.has(stmt)) continue;
-        if (!(dep in stateDeclarations)) {
-          stateDeclarations[dep] = null;
-        }
+        if (!stateDeclarations.has(dep)) stateDeclarations.set(dep, null);
       }
     }
   }
 
-  return { stateDeclarations, queryStatements, mutationStatements };
+  return {
+    stateDeclarations: Object.fromEntries(stateDeclarations),
+    queryStatements,
+    mutationStatements,
+  };
 }
 
 const DEFAULT_ROOT_STATEMENT_ID = "root";
@@ -594,7 +597,7 @@ export function createStreamParser(cat: ParamMap, rootName?: string): StreamPars
     let stmtStart = completedEnd;
 
     for (let i = completedEnd; i < cleaned.length; i++) {
-      const c = cleaned[i];
+      const c = cleaned.charAt(i);
       if (esc) {
         esc = false;
         continue;
@@ -623,15 +626,15 @@ export function createStreamParser(cat: ParamMap, rootName?: string): StreamPars
         let peek = i + 1;
         while (
           peek < cleaned.length &&
-          (cleaned[peek] === " " ||
-            cleaned[peek] === "\t" ||
-            cleaned[peek] === "\r" ||
-            cleaned[peek] === "\n")
+          (cleaned.charAt(peek) === " " ||
+            cleaned.charAt(peek) === "\t" ||
+            cleaned.charAt(peek) === "\r" ||
+            cleaned.charAt(peek) === "\n")
         )
           peek++;
         if (
           peek < cleaned.length &&
-          (cleaned[peek] === "?" || (cleaned[peek] === ":" && ternaryDepth > 0))
+          (cleaned.charAt(peek) === "?" || (cleaned.charAt(peek) === ":" && ternaryDepth > 0))
         ) {
           continue; // ternary continuation — don't split
         }
@@ -748,20 +751,23 @@ function inlineDataRefs(node: unknown, defs: DataDefs, inlining?: Set<string>): 
     const body = inlineDataRefs(defs.get(ref), defs, new Set(inlining).add(ref));
     return { ...(body as object), ...beside };
   }
-  const copy = (Array.isArray(node) ? [...node] : { ...node }) as Record<string, unknown>;
   let changed = false;
-  for (const [key, value] of Object.entries(copy)) {
-    copy[key] = inlineDataRefs(value, defs, inlining);
-    changed ||= copy[key] !== value;
+  function expand(value: unknown) {
+    const next = inlineDataRefs(value, defs, inlining);
+    if (next !== value) changed = true;
+    return next;
   }
+  const copy = Array.isArray(node)
+    ? node.map(expand)
+    : Object.fromEntries(Object.entries(node).map(([key, value]) => [key, expand(value)]));
   return changed ? copy : node;
 }
 
 function compileParams(def: JSONSchemaDef, defs: DataDefs): ParamDef[] {
   const properties = def.properties ?? {};
   const required = def.required ?? [];
-  return Object.keys(properties).map((key) => {
-    const schema = defs.size ? inlineDataRefs(properties[key], defs) : properties[key];
+  return Object.entries(properties).map(([key, value]) => {
+    const schema = defs.size ? inlineDataRefs(value, defs) : value;
     return {
       name: key,
       required: required.includes(key),
@@ -777,7 +783,7 @@ export function compileSchema(schema: LibraryJSONSchema): ParamMap {
   // Action $defs (ActionExpression, OpenUrl, custom actions) and named prop
   // types (tagSchemaId, e.g. Format) are data shapes, never components
   const defs: DataDefs = new Map();
-  const actionNames = new Set([...Object.keys(ACTION_DEFS), ...Object.keys(schema.actions ?? {})]);
+  const actionNames = new Set([...ACTION_DEF_NAMES, ...Object.keys(schema.actions ?? {})]);
   for (const [name, body] of Object.entries(schema.$defs ?? {})) {
     // zod names an untagged recursive type (a z.lazy prop) __schema0. Validation
     // does not follow it, as before.
@@ -810,22 +816,13 @@ export function compileSchema(schema: LibraryJSONSchema): ParamMap {
  * const parser = createParser(library.toJSONSchema());
  * const result = parser.parse(openuiLangString);
  * ```
+ *
+ * This one sends no telemetry: the package entry's `createParser` (telemetry-parser.ts)
+ * wraps it, and `@openuidev/lang-core/exact` exports it as is.
  */
 export function createParser(schema: LibraryJSONSchema, rootName?: string): Parser {
   const paramMap = compileSchema(schema);
-  return {
-    parse(input: string): ParseResult {
-      const telemetry = prepareParserParseTelemetry();
-      try {
-        const result = parse(input, paramMap, rootName);
-        captureParserParseResult(telemetry, result);
-        return result;
-      } catch (error) {
-        captureParserParseException(telemetry);
-        throw error;
-      }
-    },
-  };
+  return { parse: (input: string): ParseResult => parse(input, paramMap, rootName) };
 }
 
 /**

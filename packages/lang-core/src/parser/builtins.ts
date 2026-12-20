@@ -1,4 +1,8 @@
-/** Built-in functions and action steps (defined like library ones), and reserved calls. */
+/**
+ * Built-in functions and action steps (defined like library ones), and reserved calls.
+ * The Zod half: descriptions and schemas for prompts and JSON Schema. What runs lives in
+ * `builtin-calls.ts`, which the parser and evaluator import without Zod.
+ */
 
 import { z } from "zod/v4";
 import {
@@ -8,36 +12,25 @@ import {
   type DefinedFunction,
 } from "../functions";
 import { actionRef, tagPromptName } from "../signature";
-import type { ActionStep, CallDef, ParamMap } from "./types";
+import {
+  BUILTIN_FUNCTIONS,
+  BUILTIN_STEP_IMPLS,
+  type BuiltinFunctionImpl,
+  type BuiltinStepImpl,
+} from "./builtin-calls";
+import type { ActionStep } from "./types";
 
-/** Resolve a field path on an object. Supports dot-paths: "state.name" → obj.state.name */
-function resolveField(obj: any, path: string): unknown {
-  if (!path || obj == null) return undefined;
-  if (!path.includes(".")) return obj[path];
-  let cur = obj;
-  for (const p of path.split(".")) {
-    if (cur == null) return undefined;
-    cur = cur[p];
-  }
-  return cur;
-}
+export {
+  ACTION_STEPS,
+  BUILTIN_CALLS,
+  getCallDefs,
+  isBuiltin,
+  isReservedCall,
+  isStep,
+  RESERVED_CALLS,
+  toNumber,
+} from "./builtin-calls";
 
-function toNumber(val: unknown): number {
-  if (typeof val === "number") return val;
-  if (typeof val === "string") {
-    const n = Number(val);
-    return isNaN(n) ? 0 : n;
-  }
-  if (typeof val === "boolean") return val ? 1 : 0;
-  return 0;
-}
-
-const sumOf = (arr: unknown[]) => arr.reduce((a: number, b: unknown) => a + toNumber(b), 0);
-/** Applies a numeric function to a number, or to each element of a list (nested lists too). */
-const elementwise = (value: unknown, fn: (n: number) => number): number | number[] =>
-  Array.isArray(value)
-    ? (value.map((item) => elementwise(item, fn)) as number[])
-    : fn(toNumber(value));
 const numberOrList = () => z.union([z.number(), z.array(z.number())]);
 const array = () => z.array(z.any());
 const numbers = () => z.object({ numbers: z.array(z.number()) });
@@ -48,183 +41,86 @@ export type BuiltinFunction = Omit<DefinedFunction<any, any>, "fn"> & {
   lazy?: true;
 };
 
+function runtimeOf<T extends BuiltinFunctionImpl | BuiltinStepImpl>(
+  impls: ReadonlyMap<string, T>,
+  name: string,
+): T {
+  const impl = impls.get(name);
+  if (!impl) throw new Error(`[OpenUI] built-in "${name}" has no runtime definition.`);
+  return impl;
+}
+
+/** Describes the runtime built-in `name` for prompts: its description, params and return type. */
+function builtin(
+  name: string,
+  description: string,
+  params: z.ZodObject,
+  returns?: z.ZodType,
+): BuiltinFunction {
+  const { fn, lazy } = runtimeOf(BUILTIN_FUNCTIONS, name);
+  if (lazy) return { name, description, params, lazy };
+  return defineFunction({ name, description, params, returns, fn: fn as never });
+}
+
 const builtins: BuiltinFunction[] = [
-  defineFunction({
-    name: "Count",
-    description: "Returns array length",
-    params: z.object({ array: array() }),
-    returns: z.number(),
-    fn: ({ array }) => (Array.isArray(array) ? array.length : 0),
-  }),
-  defineFunction({
-    name: "First",
-    description: "Returns first element of array",
-    params: z.object({ array: array() }),
-    returns: z.any(),
-    fn: ({ array }) => (Array.isArray(array) ? (array[0] ?? null) : null),
-  }),
-  defineFunction({
-    name: "Last",
-    description: "Returns last element of array",
-    params: z.object({ array: array() }),
-    returns: z.any(),
-    fn: ({ array }) => (Array.isArray(array) ? (array[array.length - 1] ?? null) : null),
-  }),
-  defineFunction({
-    name: "Sum",
-    description: "Sum of numeric array",
-    params: numbers(),
-    returns: z.number(),
-    fn: ({ numbers }) => (Array.isArray(numbers) ? sumOf(numbers) : 0),
-  }),
-  defineFunction({
-    name: "Avg",
-    description: "Average of numeric array",
-    params: numbers(),
-    returns: z.number(),
-    fn: ({ numbers }) =>
-      Array.isArray(numbers) && numbers.length ? sumOf(numbers) / numbers.length : 0,
-  }),
-  defineFunction({
-    name: "Min",
-    description: "Minimum value in array",
-    params: numbers(),
-    returns: z.number(),
-    fn: ({ numbers }) =>
-      Array.isArray(numbers) && numbers.length
-        ? numbers.reduce((acc, b) => Math.min(acc, toNumber(b)), toNumber(numbers[0]))
-        : 0,
-  }),
-  defineFunction({
-    name: "Max",
-    description: "Maximum value in array",
-    params: numbers(),
-    returns: z.number(),
-    fn: ({ numbers }) =>
-      Array.isArray(numbers) && numbers.length
-        ? numbers.reduce((acc, b) => Math.max(acc, toNumber(b)), toNumber(numbers[0]))
-        : 0,
-  }),
-  defineFunction({
-    name: "Sort",
-    description: 'Sort array by field. Direction: "asc" (default) or "desc"',
-    params: z.object({
+  builtin("Count", "Returns array length", z.object({ array: array() }), z.number()),
+  builtin("First", "Returns first element of array", z.object({ array: array() }), z.any()),
+  builtin("Last", "Returns last element of array", z.object({ array: array() }), z.any()),
+  builtin("Sum", "Sum of numeric array", numbers(), z.number()),
+  builtin("Avg", "Average of numeric array", numbers(), z.number()),
+  builtin("Min", "Minimum value in array", numbers(), z.number()),
+  builtin("Max", "Maximum value in array", numbers(), z.number()),
+  builtin(
+    "Sort",
+    'Sort array by field. Direction: "asc" (default) or "desc"',
+    z.object({
       array: array(),
       field: z.string(),
       direction: z.enum(["asc", "desc"]).optional(),
     }),
-    returns: array(),
-    fn: ({ array, field, direction }) => {
-      if (!Array.isArray(array)) return array;
-      const f = String(field ?? "");
-      const desc = String(direction ?? "asc") === "desc";
-      return [...array].sort((a: any, b: any) => {
-        const av = f ? resolveField(a, f) : a;
-        const bv = f ? resolveField(b, f) : b;
-        const aIsNumeric =
-          typeof av === "number" || (typeof av === "string" && !isNaN(Number(av)) && av !== "");
-        const bIsNumeric =
-          typeof bv === "number" || (typeof bv === "string" && !isNaN(Number(bv)) && bv !== "");
-        if (aIsNumeric && bIsNumeric) {
-          const diff = toNumber(av) - toNumber(bv);
-          return desc ? -diff : diff;
-        }
-        const cmp = String(av ?? "").localeCompare(String(bv ?? ""));
-        return desc ? -cmp : cmp;
-      });
-    },
-  }),
-  defineFunction({
-    name: "Filter",
-    description: "Filter array by field value",
-    params: z.object({
+    array(),
+  ),
+  builtin(
+    "Filter",
+    "Filter array by field value",
+    z.object({
       array: array(),
       field: z.string(),
       operator: z.enum(["==", "!=", ">", "<", ">=", "<=", "contains"]),
       value: z.any(),
     }),
-    returns: array(),
-    fn: ({ array, field, operator, value }) => {
-      if (!Array.isArray(array)) return [];
-      const f = String(field ?? "");
-      const o = String(operator ?? "==");
-      return array.filter((item: any) => {
-        const v = f ? resolveField(item, f) : item;
-        switch (o) {
-          case "==":
-            return v == value;
-          case "!=":
-            return v != value;
-          case ">":
-            return toNumber(v) > toNumber(value);
-          case "<":
-            return toNumber(v) < toNumber(value);
-          case ">=":
-            return toNumber(v) >= toNumber(value);
-          case "<=":
-            return toNumber(v) <= toNumber(value);
-          case "contains":
-            return String(v ?? "").includes(String(value ?? ""));
-          default:
-            return false;
-        }
-      });
-    },
-  }),
-  defineFunction({
-    name: "Round",
-    description: "Round to N decimal places (default 0)",
-    params: z.object({ number: numberOrList(), decimals: z.number().optional() }),
-    returns: numberOrList(),
-    fn: ({ number, decimals }) => {
-      const d = decimals != null ? toNumber(decimals) : 0;
-      const factor = Math.pow(10, d);
-      return elementwise(number, (n) => Math.round(n * factor) / factor);
-    },
-  }),
-  defineFunction({
-    name: "Abs",
-    description: "Absolute value",
-    params: z.object({ number: numberOrList() }),
-    returns: numberOrList(),
-    fn: ({ number }) => elementwise(number, Math.abs),
-  }),
-  defineFunction({
-    name: "Floor",
-    description: "Round down to nearest integer",
-    params: z.object({ number: numberOrList() }),
-    returns: numberOrList(),
-    fn: ({ number }) => elementwise(number, Math.floor),
-  }),
-  defineFunction({
-    name: "Ceil",
-    description: "Round up to nearest integer",
-    params: z.object({ number: numberOrList() }),
-    returns: numberOrList(),
-    fn: ({ number }) => elementwise(number, Math.ceil),
-  }),
-  {
-    name: "Each",
-    description:
-      "Evaluate template for each element. varName is the loop variable — use it ONLY inside the template expression (inline). Do NOT create a separate statement for the template.",
-    params: z.object({ array: array(), varName: z.string(), template: z.any() }),
-    lazy: true,
-  },
+    array(),
+  ),
+  builtin(
+    "Round",
+    "Round to N decimal places (default 0)",
+    z.object({ number: numberOrList(), decimals: z.number().optional() }),
+    numberOrList(),
+  ),
+  builtin("Abs", "Absolute value", z.object({ number: numberOrList() }), numberOrList()),
+  builtin(
+    "Floor",
+    "Round down to nearest integer",
+    z.object({ number: numberOrList() }),
+    numberOrList(),
+  ),
+  builtin(
+    "Ceil",
+    "Round up to nearest integer",
+    z.object({ number: numberOrList() }),
+    numberOrList(),
+  ),
+  builtin(
+    "Each",
+    "Evaluate template for each element. varName is the loop variable — use it ONLY inside the template expression (inline). Do NOT create a separate statement for the template.",
+    z.object({ array: array(), varName: z.string(), template: z.any() }),
+  ),
 ];
 
 /** All built-in functions by name, in prompt order. */
 export const BUILTINS: Record<string, BuiltinFunction> = Object.fromEntries(
   builtins.map((b) => [b.name, b]),
 );
-
-/** Maps parser-level action step names → runtime step type values. Single source of truth. */
-export const ACTION_STEPS = {
-  Run: "run",
-  ToAssistant: "continue_conversation",
-  OpenUrl: "open_url",
-  Set: "set",
-  Reset: "reset",
-} as const;
 
 /** A schema that only names its type in prompt signatures, e.g. `$variable`. */
 function named(id: string) {
@@ -276,104 +172,48 @@ export type BuiltinStep = DefinedAction<any> & {
   lazy?: true;
 };
 
+/** Describes the runtime step `name` for prompts; `ref` replaces the generic one. */
+function builtinStep(
+  name: string,
+  description: string,
+  params: z.ZodObject,
+  ref?: ActionRef,
+): BuiltinStep {
+  const { step, lazy } = runtimeOf(BUILTIN_STEP_IMPLS, name);
+  return {
+    ...defineAction({ name, description, params }),
+    ...(ref ? { ref } : {}),
+    ...(step ? { step } : {}),
+    ...(lazy ? { lazy } : {}),
+  };
+}
+
 const builtinSteps: BuiltinStep[] = [
-  {
-    ...defineAction({
-      name: "Run",
-      description: "Execute a Mutation or re-fetch a Query (ref must be a declared Query/Mutation)",
-      params: z.object({ ref: named("Query | Mutation") }),
-    }),
-    lazy: true,
-  },
-  {
-    ...defineAction({
-      name: "ToAssistant",
-      description:
-        'Send a message to the assistant (for conversational buttons like "Tell me more", "Explain this"). The optional context is any value (object, array, string, number) passed to the assistant as hidden data, e.g. @ToAssistant("Show details", {orderId: 42})',
-      params: z.object({ message: z.string(), context: z.any().optional() }),
-    }),
-    ref: steps.ToAssistant.ref,
-    // The context may be any value and is passed through unchanged; null means none
-    step: ({ message, context }) => ({
-      type: ACTION_STEPS.ToAssistant,
-      message: String(message ?? ""),
-      context: context ?? undefined,
-    }),
-  },
-  {
-    ...defineAction({
-      name: "OpenUrl",
-      description: "Navigate to a URL",
-      params: z.object({ url: z.string() }),
-    }),
-    ref: steps.OpenUrl.ref,
-    step: ({ url }) => ({ type: ACTION_STEPS.OpenUrl, url: String(url ?? "") }),
-  },
-  {
-    ...defineAction({
-      name: "Set",
-      description: "Set a $variable to a specific value",
-      params: z.object({ variable: named("$variable"), value: z.any() }),
-    }),
-    lazy: true,
-  },
-  {
-    ...defineAction({
-      name: "Reset",
-      description:
-        'Reset $variables to their declared defaults; pass several to reset each (e.g. @Reset($title, $priority) restores $title="" and $priority="medium")',
-      params: z.object({ variable: named("$variable") }),
-    }),
-    lazy: true,
-  },
+  builtinStep(
+    "Run",
+    "Execute a Mutation or re-fetch a Query (ref must be a declared Query/Mutation)",
+    z.object({ ref: named("Query | Mutation") }),
+  ),
+  builtinStep(
+    "ToAssistant",
+    'Send a message to the assistant (for conversational buttons like "Tell me more", "Explain this"). The optional context is any value (object, array, string, number) passed to the assistant as hidden data, e.g. @ToAssistant("Show details", {orderId: 42})',
+    z.object({ message: z.string(), context: z.any().optional() }),
+    steps.ToAssistant.ref,
+  ),
+  builtinStep("OpenUrl", "Navigate to a URL", z.object({ url: z.string() }), steps.OpenUrl.ref),
+  builtinStep(
+    "Set",
+    "Set a $variable to a specific value",
+    z.object({ variable: named("$variable"), value: z.any() }),
+  ),
+  builtinStep(
+    "Reset",
+    'Reset $variables to their declared defaults; pass several to reset each (e.g. @Reset($title, $priority) restores $title="" and $priority="medium")',
+    z.object({ variable: named("$variable") }),
+  ),
 ];
 
 /** All built-in steps by name, in prompt order. */
 export const BUILTIN_STEPS: Record<string, BuiltinStep> = Object.fromEntries(
   builtinSteps.map((s) => [s.name, s]),
 );
-
-const callDef = (kind: CallDef["kind"], def: BuiltinFunction | BuiltinStep): CallDef => ({
-  kind,
-  params: Object.keys(def.params.shape).map((name) => ({ name, required: false })),
-  builtin: true,
-  ...(def.lazy ? { lazy: true } : {}),
-});
-
-/** The built-in functions, steps and Action: the base of every library's call registry. */
-export const BUILTIN_CALLS: ReadonlyMap<string, CallDef> = new Map([
-  ...builtins.map((b) => [b.name, callDef("function", b)] as const),
-  ...builtinSteps.map((s) => [s.name, callDef("action", s)] as const),
-  [
-    "Action",
-    { kind: "action", params: [{ name: "steps", required: true }], builtin: true, lazy: true },
-  ],
-]);
-
-// getCallDefs(cat).get("Percent") -> the library's @Percent; no cat -> built-ins only
-export function getCallDefs(cat: ParamMap | undefined): ReadonlyMap<string, CallDef> {
-  return cat?.callDefs ?? BUILTIN_CALLS;
-}
-
-/** True for a built-in function, step, or Action (not a component). */
-export function isBuiltin(name: string): boolean {
-  return BUILTIN_CALLS.has(name);
-}
-
-/** True for a step call: a built-in step, Action, or one of `actions`. */
-export function isStep(name: string, actions?: object): boolean {
-  return (
-    BUILTIN_CALLS.get(name)?.kind === "action" ||
-    (!!actions && Object.prototype.hasOwnProperty.call(actions, name))
-  );
-}
-
-/** Reserved statement-level call names — not builtins, not components */
-export const RESERVED_CALLS = { Query: "Query", Mutation: "Mutation" } as const;
-
-/** Check if a name is a reserved statement call (Query, Mutation) */
-export function isReservedCall(name: string): boolean {
-  return name in RESERVED_CALLS;
-}
-
-export { toNumber };

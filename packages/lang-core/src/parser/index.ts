@@ -13,8 +13,9 @@ export type {
   ValidationErrorCode,
 } from "./types";
 
-export { createParser, createStreamingParser, parse } from "./parser";
+export { createStreamingParser, parse } from "./parser";
 export type { Parser, StreamParser } from "./parser";
+export { createParser } from "./telemetry-parser";
 
 export { enrichErrors } from "./enrich-errors";
 

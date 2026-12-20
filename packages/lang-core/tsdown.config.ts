@@ -7,6 +7,7 @@ export default defineConfig({
     postinstall: "src/postinstall.ts",
     cloud: "src/cloud.ts",
     runtime: "src/runtime/runtime.ts",
+    exact: "src/exact.ts",
   },
   format: ["esm", "cjs"],
   dts: true,

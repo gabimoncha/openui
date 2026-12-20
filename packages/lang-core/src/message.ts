@@ -54,13 +54,13 @@ const decode = (s: string) => {
 };
 
 function readAttributes(query = ""): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out = new Map<string, string>();
   for (const pair of query.split("&")) {
     const eq = pair.indexOf("=");
     const key = decode(eq === -1 ? pair : pair.slice(0, eq));
-    if (key) out[key] = eq === -1 ? "" : decode(pair.slice(eq + 1));
+    if (key) out.set(key, eq === -1 ? "" : decode(pair.slice(eq + 1)));
   }
-  return out;
+  return Object.fromEntries(out);
 }
 
 /** Splits a stored message into its content, context, attributes and end flag. */
@@ -97,7 +97,7 @@ export function parseMessage(raw: string, { streaming }: ParseMessageOptions = {
     close();
     if (match[1] === "end") {
       endAt = sections.length - 1;
-      if (i === lines.length - 2 && lines[i + 1] === "") break;
+      if (i === lines.length - 2 && lines.at(-1) === "") break;
       continue;
     }
     sections.push({ kind: match[1], attributes: readAttributes(match[2]), lines: [] });
@@ -108,13 +108,13 @@ export function parseMessage(raw: string, { streaming }: ParseMessageOptions = {
   const kinds = sections.map((s) => s.kind);
   const win = Math.max(0, kinds.lastIndexOf("content"));
   const ctx = kinds.lastIndexOf("context");
-  let context: unknown = ctx > win ? sections[ctx].lines.join("\n") : null;
+  let context: unknown = ctx > win ? sections.at(ctx)!.lines.join("\n") : null;
   try {
     if (typeof context === "string") context = JSON.parse(context);
   } catch {
     // Not JSON (yet): keep the raw text.
   }
-  const winner = sections[win];
+  const winner = sections.at(win)!;
   // Like context, an `end` before the winning content belongs to an earlier attempt.
   const end = endAt >= win;
   return { content: winner.lines.join("\n"), context, attributes: winner.attributes, end };

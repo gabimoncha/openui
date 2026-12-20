@@ -210,13 +210,13 @@ export function literalValue(node: ASTNode): { v: unknown } | undefined {
       return { v };
     }
     case "Obj": {
-      const v: Record<string, unknown> = {};
+      const entries: [string, unknown][] = [];
       for (const [k, e] of node.entries) {
         const lit = literalValue(e);
         if (!lit) return undefined;
-        v[k] = lit.v;
+        entries.push([k, lit.v]);
       }
-      return { v };
+      return { v: Object.fromEntries(entries) };
     }
     default:
       return undefined;

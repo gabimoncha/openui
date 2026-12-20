@@ -1,7 +1,7 @@
 /**
  * Ported from react-lang 1.2.0 hooks/useOpenUIState.ts.
  */
-import { ACTION_STEPS } from "../../parser/builtins";
+import { ACTION_STEPS } from "../../parser/builtin-calls";
 import {
   BuiltinActionType,
   type ActionEvent,

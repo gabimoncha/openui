@@ -112,8 +112,8 @@ export function split(tokens: Token[]): RawStmt[] {
         // the next meaningful token is `?` or `:` — if so, the ternary
         // continues on the next line and we should NOT split here.
         let peek = pos + 1;
-        while (peek < tokens.length && tokens[peek].t === T.Newline) peek++;
-        const nextT = peek < tokens.length ? tokens[peek].t : T.EOF;
+        while (peek < tokens.length && tokens.at(peek)!.t === T.Newline) peek++;
+        const nextT = peek < tokens.length ? tokens.at(peek)!.t : T.EOF;
         if (nextT === T.Question || (nextT === T.Colon && ternaryDepth > 0)) {
           // Ternary continuation — skip the newline and keep collecting
           pos++;

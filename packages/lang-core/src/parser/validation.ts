@@ -1,4 +1,5 @@
 import { isASTNode } from "./ast";
+import { ownValue } from "./data";
 import {
   isElementNode,
   type ElementNode,
@@ -263,7 +264,7 @@ function validateObjectValue(
     return INVALID;
   }
   const obj = value as Record<string, unknown>;
-  let out: Record<string, unknown> | undefined;
+  let out: Map<string, unknown> | undefined;
   const props =
     s["properties"] && typeof s["properties"] === "object"
       ? (s["properties"] as Record<string, unknown>)
@@ -273,11 +274,11 @@ function validateObjectValue(
   // Structural checks are streaming-sensitive — only run on complete input.
   if (!ctx.partial) {
     for (const key of required) {
-      const present = key in obj;
-      if (!present || obj[key] == null) {
-        const fallback = getSchemaDefaultValue(props[key]);
+      const present = Object.prototype.hasOwnProperty.call(obj, key);
+      if (!present || ownValue(obj, key) == null) {
+        const fallback = getSchemaDefaultValue(ownValue(props, key));
         if (fallback !== undefined) {
-          (out ??= { ...obj })[key] = fallback;
+          (out ??= new Map(Object.entries(obj))).set(key, fallback);
           continue;
         }
         pushValidationIssue(ctx, component, `${path}/${key}`, {
@@ -287,10 +288,10 @@ function validateObjectValue(
       }
     }
   }
-  for (const key of Object.keys(props)) {
-    if (!(key in obj)) continue;
-    const sub = props[key];
-    let next = validateSchemaValue(obj[key], sub, component, `${path}/${key}`, ctx);
+  for (const [key, sub] of Object.entries(props)) {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+    const current = ownValue(obj, key);
+    let next = validateSchemaValue(current, sub, component, `${path}/${key}`, ctx);
     if (next === INVALID) {
       next = resolveInvalidValue(required.includes(key), getSchemaDefaultValue(sub));
       if (next === INVALID) {
@@ -298,12 +299,12 @@ function validateObjectValue(
         continue;
       }
     }
-    if (next === obj[key]) continue;
-    out ??= { ...obj };
-    if (next === undefined) delete out[key];
-    else out[key] = next;
+    if (next === current) continue;
+    out ??= new Map(Object.entries(obj));
+    if (next === undefined) out.delete(key);
+    else out.set(key, next);
   }
-  return invalid ? INVALID : (out ?? obj);
+  return invalid ? INVALID : out ? Object.fromEntries(out) : obj;
 }
 
 /**

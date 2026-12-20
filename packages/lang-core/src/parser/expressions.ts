@@ -3,7 +3,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import type { ASTNode } from "./ast";
-import { isBuiltin } from "./builtins";
+import { isBuiltin } from "./builtin-calls";
 import { T, type Token } from "./tokens";
 
 // ── Precedence levels (from spec Section 2.11) ─────────────────────────────

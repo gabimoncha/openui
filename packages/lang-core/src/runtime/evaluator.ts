@@ -8,11 +8,12 @@ import { isASTNode, toLiteralAST } from "../parser/ast";
 import {
   ACTION_STEPS,
   BUILTIN_CALLS,
-  BUILTIN_STEPS,
-  BUILTINS,
+  BUILTIN_FUNCTIONS,
+  BUILTIN_STEP_IMPLS,
   isStep,
   toNumber,
-} from "../parser/builtins";
+} from "../parser/builtin-calls";
+import { ownValue } from "../parser/data";
 import { nameArgs } from "../parser/materialize";
 import type {
   ActionPlan,
@@ -87,7 +88,7 @@ export function evaluate(
 
     // ── State references ──────────────────────────────────────────────────
     case "StateRef":
-      return context.extraScope?.[node.n] ?? context.getState(node.n);
+      return ownValue(context.extraScope, node.n) ?? context.getState(node.n);
 
     // ── References ────────────────────────────────────────────────────────
     case "Ref":
@@ -103,7 +104,7 @@ export function evaluate(
     // ── Component ─────────────────────────────────────────────────────────
     case "Comp": {
       // Built-ins coerce their args, so they skip validation. Lazy ones get them unevaluated.
-      const builtin = BUILTINS[node.name];
+      const builtin = BUILTIN_FUNCTIONS.get(node.name);
       if (builtin) {
         if (builtin.lazy) return evaluateLazyBuiltin(node.name, node.args, context, schemaCtx);
         return builtin.fn!(evaluateArgs(node, context));
@@ -112,13 +113,13 @@ export function evaluate(
       if (isStep(node.name)) return evaluateActionCall(node, context);
       const fns = context.functions;
       if (fns && Object.prototype.hasOwnProperty.call(fns, node.name)) {
-        return callFunction(node.name, fns[node.name]!, node, context);
+        return callFunction(node.name, ownValue(fns, node.name)!, node, context);
       }
       // Custom actions: a one-step plan; any invalid arg gives an empty plan, a no-op,
       // even an optional one with a default: @ExportFile("r", "xlsx") must not export csv
       const acts = context.actions;
       if (acts && Object.prototype.hasOwnProperty.call(acts, node.name)) {
-        const def = acts[node.name]!;
+        const def = ownValue(acts, node.name)!;
         const args = callArgs(node, context, def.params);
         if (missesRequired(args, def.params)) return { steps: [] };
         const params = checkValue(args, def.params, node.name, "", context, true);
@@ -135,45 +136,47 @@ export function evaluate(
       // With schema context: emit ReactiveAssign for StateRef on reactive props.
       // Without schema context: preserve StateRef as AST for evaluate-tree to handle.
       if (node.mappedProps) {
-        const def = schemaCtx?.library.components[node.name];
-        const props: Record<string, unknown> = {};
+        const def = ownValue(schemaCtx?.library.components, node.name);
+        const props = new Map<string, unknown>();
         for (const [key, val] of Object.entries(node.mappedProps)) {
-          const propSchema = def?.props?.shape?.[key];
+          const propSchema = ownValue(def?.props?.shape, key);
           if (val.k === "StateRef" && propSchema && isReactiveSchema(propSchema)) {
             // Reactive schema + StateRef → emit ReactiveAssign marker
-            props[key] = {
+            props.set(key, {
               __reactive: "assign" as const,
               target: val.n,
               expr: { k: "StateRef" as const, n: "$value" },
-            };
+            });
           } else if (val.k === "StateRef") {
             // Non-reactive StateRef or no schema context → preserve for evaluate-tree
-            props[key] = schemaCtx ? context.getState(val.n) : val;
+            props.set(key, schemaCtx ? context.getState(val.n) : val);
           } else {
-            props[key] = evaluate(val, context, schemaCtx);
+            props.set(key, evaluate(val, context, schemaCtx));
           }
         }
-        const result: ElementNode = {
-          type: "element",
-          typeName: node.name,
-          props,
-          partial: false,
-          hasDynamicProps: true,
-          ...(node.componentId ? { componentId: node.componentId } : {}),
-        };
         // If we have schema context, recursively evaluate nested ElementNodes in props
         if (schemaCtx) {
-          for (const [key, val] of Object.entries(props)) {
+          for (const [key, val] of props) {
             if (isElementNode(val)) {
-              props[key] = evaluateElementInline(val, context, schemaCtx);
+              props.set(key, evaluateElementInline(val, context, schemaCtx));
             } else if (Array.isArray(val)) {
-              props[key] = val.map((item) =>
-                isElementNode(item) ? evaluateElementInline(item, context, schemaCtx) : item,
+              props.set(
+                key,
+                val.map((item) =>
+                  isElementNode(item) ? evaluateElementInline(item, context, schemaCtx) : item,
+                ),
               );
             }
           }
         }
-        return result;
+        return {
+          type: "element",
+          typeName: node.name,
+          props: Object.fromEntries(props),
+          partial: false,
+          hasDynamicProps: true,
+          ...(node.componentId ? { componentId: node.componentId } : {}),
+        } satisfies ElementNode;
       }
       // After materializeValue, all catalog/unknown components are lowered to
       // ElementNode at parse time. Only builtins and mappedProps Comp nodes
@@ -255,9 +258,9 @@ export function evaluate(
       // Array pluck: if obj is an array, extract field from every element
       if (Array.isArray(obj)) {
         if (node.field === "length") return obj.length;
-        return obj.map((item: any) => item?.[node.field] ?? null);
+        return obj.map((item: any) => ownValue(item, node.field) ?? null);
       }
-      return obj[node.field];
+      return ownValue(obj, node.field);
     }
 
     // ── Index access ──────────────────────────────────────────────────────
@@ -266,9 +269,10 @@ export function evaluate(
       const idx = evaluate(node.index, context);
       if (obj == null || idx == null) return null;
       if (Array.isArray(obj)) {
-        return obj[toNumber(idx)];
+        const index = toNumber(idx);
+        return Number.isInteger(index) && index >= 0 ? obj.at(index) : undefined;
       }
-      return obj[String(idx)];
+      return ownValue(obj, String(idx));
     }
 
     // ── Assignment ────────────────────────────────────────────────────────
@@ -302,14 +306,14 @@ function evaluateElementInline(
   schemaCtx: SchemaContext,
 ): ElementNode {
   if (el.hasDynamicProps === false) return el;
-  const def = schemaCtx.library.components[el.typeName];
-  const evaluated: Record<string, unknown> = {};
-
-  for (const [key, value] of Object.entries(el.props)) {
-    const propSchema = def?.props?.shape?.[key];
-    evaluated[key] = evaluatePropInline(value, context, schemaCtx, propSchema);
-  }
-  return { ...el, props: evaluated };
+  const def = ownValue(schemaCtx.library.components, el.typeName);
+  const props = Object.fromEntries(
+    Object.entries(el.props).map(([key, value]) => {
+      const propSchema = ownValue(def?.props?.shape, key);
+      return [key, evaluatePropInline(value, context, schemaCtx, propSchema)];
+    }),
+  );
+  return { ...el, props };
 }
 
 /**
@@ -336,9 +340,9 @@ function evaluateArgs(
 ): Record<string, unknown> {
   // The parser names args in mappedProps; an AST from parseExpression() alone is named here
   const named = node.mappedProps ?? nameArgs(node.args, params);
-  const args: Record<string, unknown> = {};
-  for (const key in named) args[key] = evaluate(named[key]!, context);
-  return args;
+  return Object.fromEntries(
+    Object.entries(named).map(([key, value]) => [key, evaluate(value, context)]),
+  );
 }
 
 /** A library function's or action's args; an explicit null for an optional param is omitted, so its default applies. */
@@ -353,10 +357,9 @@ function callArgs(
     context,
     names.map((name) => ({ name, required: false })),
   );
-  for (const key in args) {
-    if (args[key] === null && !params.required?.includes(key)) delete args[key];
-  }
-  return args;
+  return Object.fromEntries(
+    Object.entries(args).filter(([key, value]) => value !== null || params.required?.includes(key)),
+  );
 }
 
 // returns z.string() but fn gives 5 -> reports "@Percent: ... expects string but got number".
@@ -378,7 +381,9 @@ function checkValue(
 // @Percent($p) with $p unset -> null, no error
 function missesRequired(args: Record<string, unknown>, params: RuntimeFunction["params"]): boolean {
   return !!params.required?.some(
-    (key) => args[key] == null && getSchemaDefaultValue(params.properties?.[key]) === undefined,
+    (key) =>
+      ownValue(args, key) == null &&
+      getSchemaDefaultValue(ownValue(params.properties, key)) === undefined,
   );
 }
 
@@ -440,7 +445,7 @@ function evaluateActionCall(node: ASTNode & { k: "Comp" }, context: EvaluationCo
     const list = args.length > 0 ? evaluate(args[0], context) : [];
     return flattenPlans(Array.isArray(list) ? list : []);
   }
-  const def = BUILTIN_STEPS[name]!;
+  const def = BUILTIN_STEP_IMPLS.get(name)!;
   const step = def.step ? def.step(evaluateArgs(node, context)) : evaluateLazyStep(name, args);
   return { steps: step ? [step] : [] };
 }
@@ -544,9 +549,7 @@ function mapValues(
   record: Record<string, ASTNode>,
   fn: (node: ASTNode) => ASTNode,
 ): Record<string, ASTNode> {
-  const out: Record<string, ASTNode> = {};
-  for (const key in record) out[key] = fn(record[key]!);
-  return out;
+  return Object.fromEntries(Object.entries(record).map(([key, value]) => [key, fn(value)]));
 }
 
 /**
