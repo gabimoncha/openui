@@ -118,11 +118,9 @@ interface CacheEntry {
 function stableStringify(value: unknown): string {
   return JSON.stringify(value, (_key: string, val: unknown) => {
     if (val && typeof val === "object" && !Array.isArray(val)) {
-      const sorted: Record<string, unknown> = {};
-      for (const k of Object.keys(val as object).sort()) {
-        sorted[k] = (val as any)[k];
-      }
-      return sorted;
+      return Object.fromEntries(
+        Object.entries(val).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+      );
     }
     // Values JSON drops or merges
     if (val === undefined) return "__undefined__";
@@ -147,9 +145,10 @@ function toQueryNode(
   extraDeps?: (toolName: string) => Record<string, unknown> | undefined,
 ): QueryNode {
   const toolName = statement.toolAST ? (evaluate(statement.toolAST, context) as string) : "";
-  const deps: Record<string, unknown> = {};
-  for (const ref of statement.deps ?? []) deps[ref] = context.getState(ref);
-  Object.assign(deps, extraDeps?.(toolName));
+  const deps = new Map<string, unknown>(
+    (statement.deps ?? []).map((ref) => [ref, context.getState(ref)]),
+  );
+  for (const [key, value] of Object.entries(extraDeps?.(toolName) ?? {})) deps.set(key, value);
   return {
     statementId: statement.statementId,
     toolName,
@@ -158,7 +157,7 @@ function toQueryNode(
     refreshInterval: statement.refreshAST
       ? (evaluate(statement.refreshAST, context) as number)
       : undefined,
-    deps: Object.keys(deps).length > 0 ? deps : undefined,
+    deps: deps.size > 0 ? Object.fromEntries(deps) : undefined,
     complete: statement.complete,
     waitFor: statement.waitFor,
   };
@@ -191,25 +190,36 @@ export function createQueryManager(toolProvider: ToolProvider | null): QueryMana
   // ── Snapshot & notification ──────────────────────────────────────────────
 
   function rebuildSnapshot(): boolean {
-    const out: QuerySnapshot = {
-      __openui_loading: [],
-      __openui_refetching: [],
-      __openui_errors: [],
-    };
+    const loading: string[] = [];
+    const refetching: string[] = [];
+    const errors: OpenUIError[] = [];
+    const results = new Map<string, unknown>();
 
     for (const [sid, q] of queries) {
-      out[sid] = getResult(sid);
+      results.set(sid, getResult(sid));
       if (isPending(sid)) {
-        out.__openui_loading.push(sid);
-        if (q.everFetched) out.__openui_refetching.push(sid);
+        loading.push(sid);
+        if (q.everFetched) refetching.push(sid);
       }
-      if (q.error) out.__openui_errors.push(q.error);
+      if (q.error) errors.push(q.error);
     }
 
     for (const [sid, m] of mutations) {
-      out[sid] = m.result;
-      if (m.error) out.__openui_errors.push(m.error);
+      results.set(sid, m.result);
+      if (m.error) errors.push(m.error);
     }
+
+    // Reserved status keys always describe the manager. A query with the
+    // same name remains readable through getResult().
+    results.delete("__openui_loading");
+    results.delete("__openui_refetching");
+    results.delete("__openui_errors");
+    const out = Object.fromEntries([
+      ["__openui_loading", loading],
+      ["__openui_refetching", refetching],
+      ["__openui_errors", errors],
+      ...results,
+    ]) as QuerySnapshot;
 
     try {
       const outJson = JSON.stringify(out);
@@ -436,7 +446,9 @@ export function createQueryManager(toolProvider: ToolProvider | null): QueryMana
           clearInterval(q.timer);
           q.timer = undefined;
         }
-        if (newInterval > 0) {
+        // A runtime with no setInterval (Hermes under Expo Exact) refreshes on its own clock
+        // through invalidate(); the interval is still recorded.
+        if (newInterval > 0 && typeof setInterval === "function") {
           q.timer = setInterval(() => {
             if (disposed || !toolProvider || q.waiting) return;
             const entry = cache.get(q.cacheKey);

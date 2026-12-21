@@ -1,3 +1,5 @@
+import { ownValue } from "../parser/data";
+
 export interface ParsedRule {
   type: string;
   arg?: number | string;
@@ -136,7 +138,8 @@ export function validate(
   customValidators?: Record<string, ValidatorFn>,
 ): string | undefined {
   for (const rule of rules) {
-    const validator = customValidators?.[rule.type] ?? builtInValidators[rule.type];
+    const validator =
+      ownValue(customValidators, rule.type) ?? ownValue(builtInValidators, rule.type);
     if (!validator) {
       console.warn(`[openui] Unknown validation rule type: "${rule.type}"`);
       continue;
@@ -154,9 +157,8 @@ export function validate(
  */
 export function parseStructuredRules(rules: unknown): ParsedRule[] {
   if (!rules || typeof rules !== "object" || Array.isArray(rules)) return [];
-  const obj = rules as Record<string, any>;
   const result: ParsedRule[] = [];
-  for (const [key, val] of Object.entries(obj)) {
+  for (const [key, val] of Object.entries(rules)) {
     if (val === false || val === undefined || val === null) continue;
     if (val === true) {
       result.push({ type: key });

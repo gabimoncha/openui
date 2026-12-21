@@ -75,8 +75,9 @@ function gcUnreachable(
 
   // Remove unreachable statements
   for (let i = order.length - 1; i >= 0; i--) {
-    if (!reachable.has(order[i])) {
-      merged.delete(order[i]);
+    const id = order.at(i)!;
+    if (!reachable.has(id)) {
+      merged.delete(id);
       order.splice(i, 1);
     }
   }

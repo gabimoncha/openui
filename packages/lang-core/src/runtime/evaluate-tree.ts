@@ -8,6 +8,7 @@
  */
 
 import type { Library } from "../library";
+import { ownValue } from "../parser/data";
 import {
   isElementNode,
   type ElementNode,
@@ -40,8 +41,8 @@ export function evaluateElementProps(el: ElementNode, evalCtx: EvalContext): Ele
   if (el.hasDynamicProps === false) return el;
 
   const schemaCtx: SchemaContext = { library: evalCtx.library };
-  const def = evalCtx.library.components[el.typeName];
-  const evaluated: Record<string, unknown> = {};
+  const def = ownValue(evalCtx.library.components, el.typeName);
+  const evaluated = new Map<string, unknown>();
 
   let key = "";
   const report = (msg: string) => {
@@ -62,17 +63,17 @@ export function evaluateElementProps(el: ElementNode, evalCtx: EvalContext): Ele
 
   for (const [propKey, value] of Object.entries(el.props)) {
     key = propKey;
-    const propSchema = def?.props?.shape?.[key];
+    const propSchema = ownValue(def?.props?.shape, key);
     try {
-      evaluated[key] = evaluatePropValue(value, propCtx, schemaCtx, propSchema);
+      evaluated.set(key, evaluatePropValue(value, propCtx, schemaCtx, propSchema));
     } catch (e) {
       // Use raw value as fallback for this prop, collect structured error
-      evaluated[key] = value;
+      evaluated.set(key, value);
       report(e instanceof Error ? e.message : String(e));
     }
   }
 
-  return { ...el, props: evaluated };
+  return { ...el, props: Object.fromEntries(evaluated) };
 }
 
 /** Evaluate `root`, or the component a runtime entry (`rootExpression`) picks; null if none. */

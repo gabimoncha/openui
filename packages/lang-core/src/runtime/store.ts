@@ -2,6 +2,8 @@
 // Reactive state store for openui-lang
 // ─────────────────────────────────────────────────────────────────────────────
 
+import { ownValue } from "../parser/data";
+
 export interface Store {
   get(name: string): unknown;
   /** `pristine: true` restores a declared default that a later parse may still replace. */
@@ -48,15 +50,13 @@ export function createStore(): Store {
       !Array.isArray(value) &&
       !Array.isArray(existing)
     ) {
-      const nk = Object.keys(value as Record<string, unknown>);
-      const ok = Object.keys(existing as Record<string, unknown>);
+      const next = Object.entries(value);
+      const prev = existing as Record<string, unknown>;
       if (
-        nk.length === ok.length &&
-        nk.every((k) =>
-          Object.is(
-            (value as Record<string, unknown>)[k],
-            (existing as Record<string, unknown>)[k],
-          ),
+        next.length === Object.keys(prev).length &&
+        next.every(
+          ([k, v]) =>
+            Object.prototype.hasOwnProperty.call(prev, k) && Object.is(v, ownValue(prev, k)),
         )
       ) {
         return;
@@ -83,20 +83,20 @@ export function createStore(): Store {
     // while streaming). User-set and persisted values are never overwritten, and
     // keys are never deleted: declarations can briefly disappear while streaming.
     let changed = false;
-    for (const key of Object.keys(persisted)) {
+    for (const [key, value] of Object.entries(persisted)) {
       pristine.delete(key);
-      if (!state.has(key) || !Object.is(state.get(key), persisted[key])) {
-        state.set(key, persisted[key]);
+      if (!state.has(key) || !Object.is(state.get(key), value)) {
+        state.set(key, value);
         changed = true;
       }
     }
-    for (const key of Object.keys(defaults)) {
+    for (const [key, value] of Object.entries(defaults)) {
       if (!state.has(key)) {
-        state.set(key, defaults[key]);
+        state.set(key, value);
         pristine.add(key);
         changed = true;
-      } else if (pristine.has(key) && !Object.is(state.get(key), defaults[key])) {
-        state.set(key, defaults[key]);
+      } else if (pristine.has(key) && !Object.is(state.get(key), value)) {
+        state.set(key, value);
         changed = true;
       }
     }

@@ -5,6 +5,7 @@ import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod/v4";
 import * as exact from "../exact";
+import * as pkg from "../index";
 import { createLibrary, createParser as createTrackedParser, defineComponent } from "../index";
 import {
   ACTION_DEF_NAMES,
@@ -106,16 +107,38 @@ describe("@openuidev/lang-core/exact", () => {
     }
   });
 
-  it("exports the parser, evaluator, message and AST helpers", () => {
+  it("exports the parser, evaluator, runtime, message and AST helpers", () => {
     expect(Object.keys(exact).sort()).toEqual([
       "ACTION_STEPS",
+      "McpToolError",
+      "ToolNotFoundError",
+      "builtInValidators",
       "createParser",
+      "createQueryManager",
+      "createStore",
       "createStreamingParser",
       "evaluate",
+      "evaluateElementProps",
+      "evaluateRoot",
       "isElementNode",
+      "isReactiveAssign",
+      "isReactiveSchema",
+      "markReactive",
+      "mergeStatements",
       "parseMessage",
+      "parseRules",
+      "parseStructuredRules",
+      "stripReactiveAssign",
+      "validate",
       "walkAST",
     ]);
+  });
+
+  it("shares the package entry's runtime, apart from the telemetry-free parsers", () => {
+    const own = ["createParser", "createStreamingParser"];
+    for (const name of Object.keys(exact).filter((key) => !own.includes(key))) {
+      expect(exact[name as keyof typeof exact], name).toBe((pkg as Record<string, unknown>)[name]);
+    }
   });
 
   it("parses like the package entry, without telemetry", () => {
@@ -151,6 +174,109 @@ describe("@openuidev/lang-core/exact", () => {
     const kinds = new Set<string>();
     exact.walkAST(titles[0]!.props.text as exact.ASTNode, (node) => kinds.add(node.k));
     expect(kinds).toContain("Comp");
+  });
+
+  it("evaluates an element tree with the store's state", () => {
+    const store = exact.createStore();
+    const program = '$name = "Ada"\nroot = Card([Title("Hi " + $name)])';
+    const result = exact.createParser(schema).parse(program);
+    store.initialize(result.stateDeclarations, {});
+    const library = createLibrary({ components: [Card, Title], root: "Card" });
+    const evalCtx = {
+      ctx: { getState: (name: string) => store.get(name), resolveRef: () => undefined },
+      library,
+      store,
+    };
+    const titles = () =>
+      (exact.evaluateRoot(result, evalCtx)!.props.children as exact.ElementNode[]).map(
+        (title) => title.props.text,
+      );
+    expect(titles()).toEqual(["Hi Ada"]);
+    store.set("$name", "Grace");
+    expect(titles()).toEqual(["Hi Grace"]);
+    expect(exact.evaluateElementProps(result.root!, evalCtx)).toEqual(
+      pkg.evaluateElementProps(result.root!, evalCtx),
+    );
+  });
+
+  it("does not let query names overwrite the loading and error lists", async () => {
+    const manager = exact.createQueryManager({ callTool: async () => 42 });
+    try {
+      const keys = ["__openui_loading", "__openui_refetching", "__openui_errors"];
+      manager.evaluateQueries(
+        keys.map((statementId) => ({
+          statementId,
+          toolName: "list",
+          args: {},
+          defaults: null,
+          deps: undefined,
+          complete: true,
+        })),
+      );
+      await vi.waitFor(() => expect(manager.isAnyLoading()).toBe(false));
+      for (const key of keys) {
+        expect(manager.getResult(key)).toBe(42);
+        expect(manager.getSnapshot()[key]).toEqual([]);
+      }
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it("keeps state and query keys as data, never as prototype fields", () => {
+    const store = exact.createStore();
+    const listener = vi.fn();
+    store.subscribe(listener);
+    store.initialize(JSON.parse('{"__proto__": 1, "constructor": 2}'), {});
+    expect(store.getSnapshot()).toEqual(JSON.parse('{"__proto__": 1, "constructor": 2}'));
+    expect(Object.getPrototypeOf(store.getSnapshot())).toBe(Object.prototype);
+    store.set("form", { constructor: 1 });
+    store.set("form", {});
+    expect(listener).toHaveBeenCalledTimes(3);
+
+    expect(exact.validate("x", [{ type: "constructor" }])).toBeUndefined();
+    expect(exact.validate("", exact.parseStructuredRules({ required: true }))).toBe(
+      "This field is required",
+    );
+    expect(exact.parseRules(["minLength:3"])).toEqual([{ type: "minLength", arg: 3 }]);
+  });
+
+  it("runs queries with no setInterval, refreshing through invalidate", async () => {
+    const callTool = vi.fn(async (_tool: string, args: Record<string, unknown>) => args);
+    const manager = exact.createQueryManager({ callTool });
+    const intervals = vi.spyOn(globalThis, "setInterval");
+    vi.stubGlobal("setInterval", undefined);
+    try {
+      manager.evaluateQueries([
+        {
+          statementId: "__proto__",
+          toolName: "list",
+          args: { b: 1, a: 2 },
+          defaults: [],
+          deps: undefined,
+          refreshInterval: 5,
+          complete: true,
+        },
+      ]);
+      await vi.waitFor(() => expect(manager.isAnyLoading()).toBe(false));
+      expect(manager.getSnapshot()).toEqual(
+        JSON.parse(
+          '{"__openui_loading":[],"__openui_refetching":[],"__openui_errors":[],"__proto__":{"a":2,"b":1}}',
+        ),
+      );
+      manager.invalidate(["__proto__"]);
+      await vi.waitFor(() => expect(callTool).toHaveBeenCalledTimes(2));
+    } finally {
+      vi.unstubAllGlobals();
+      manager.dispose();
+    }
+    expect(intervals).not.toHaveBeenCalled();
+  });
+
+  it("merges an edit into a program", () => {
+    expect(exact.mergeStatements('root = Card([a])\na = Title("x")', 'a = Title("y")')).toBe(
+      'root = Card([a])\na = Title("y")',
+    );
   });
 });
 

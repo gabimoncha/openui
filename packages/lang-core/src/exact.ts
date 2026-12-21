@@ -1,5 +1,6 @@
-// `@openuidev/lang-core/exact`: the parser and evaluator for runtimes that admit plain
-// ESM only, such as Expo Exact. No Zod, telemetry, Node or DOM import is reachable from here.
+// `@openuidev/lang-core/exact`: the parser, evaluator, state store, query manager and
+// validators for runtimes that admit plain ESM only, such as Expo Exact. No Zod, telemetry,
+// Node or DOM import is reachable from here.
 // Its createParser sends no telemetry; the package entry's sends what it always has.
 
 export { parseMessage } from "./message";
@@ -29,5 +30,28 @@ export type {
   ValidationErrorCode,
 } from "./parser/types";
 
-export { evaluate } from "./runtime/evaluator";
-export type { EvaluationContext } from "./runtime/evaluator";
+export { mergeStatements } from "./parser/merge";
+
+export { isReactiveSchema, markReactive } from "./reactive";
+
+export { evaluateElementProps, evaluateRoot } from "./runtime/evaluate-tree";
+export type { EvalContext } from "./runtime/evaluate-tree";
+export { evaluate, isReactiveAssign, stripReactiveAssign } from "./runtime/evaluator";
+export type { EvaluationContext, ReactiveAssign } from "./runtime/evaluator";
+
+export { McpToolError } from "./runtime/mcp";
+export { createQueryManager } from "./runtime/queryManager";
+export type {
+  MutationNode,
+  MutationResult,
+  QueryManager,
+  QueryNode,
+  QuerySnapshot,
+  ToolProvider,
+} from "./runtime/queryManager";
+export { createStore } from "./runtime/store";
+export type { Store } from "./runtime/store";
+export { ToolNotFoundError } from "./runtime/toolProvider";
+
+export { builtInValidators, parseRules, parseStructuredRules, validate } from "./utils/validation";
+export type { ParsedRule, ValidatorFn } from "./utils/validation";
